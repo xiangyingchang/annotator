@@ -1605,7 +1605,7 @@ main {
 <body>
 <div id="app">
   <header>
-    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.2</span></h1>
+    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.3</span></h1>
     <div class="header-meta" id="headerMeta">未加载内容</div>
     <div class="actions">
       <button id="btnHistory" class="ghost" title="查看历史任务（标注会话列表）">📚 历史 <span id="historyBadge" class="hidden" style="background:var(--accent);color:white;font-size:10px;padding:1px 6px;border-radius:8px;margin-left:3px;"></span></button>
@@ -2233,16 +2233,86 @@ function isWorkspaceSupported() {
   return typeof window.showDirectoryPicker === "function";
 }
 
+// Persist the last-selected directory handle in IndexedDB so the picker can
+// reopen at the same location next time. localStorage only stores the name (for
+// the status hint) because structured-clone objects like handles need IndexedDB.
+const WS_DB_NAME = "wb-annotator";
+const WS_DB_STORE = "handles";
+const WS_DB_KEY = "lastDir";
+
+function _wsDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(WS_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      req.result.createObjectStore(WS_DB_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveWorkspaceHandle(handle) {
+  try {
+    const db = await _wsDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(WS_DB_STORE, "readwrite");
+      tx.objectStore(WS_DB_STORE).put(handle, WS_DB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (e) {
+    console.warn("保存工作区句柄失败：", e);
+  }
+}
+
+async function loadWorkspaceHandle() {
+  try {
+    const db = await _wsDb();
+    const handle = await new Promise((resolve, reject) => {
+      const tx = db.transaction(WS_DB_STORE, "readonly");
+      const req = tx.objectStore(WS_DB_STORE).get(WS_DB_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return handle;
+  } catch (e) {
+    console.warn("读取工作区句柄失败：", e);
+    return null;
+  }
+}
+
+async function clearWorkspaceHandle() {
+  try {
+    const db = await _wsDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(WS_DB_STORE, "readwrite");
+      tx.objectStore(WS_DB_STORE).delete(WS_DB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (e) {
+    console.warn("清除工作区句柄失败：", e);
+  }
+}
+
 async function pickWorkspaceDirectory() {
   if (!isWorkspaceSupported()) {
     toast("当前浏览器不支持 File System Access API，请使用 Chrome 或 Edge", 3000);
     return;
   }
   try {
-    const handle = await window.showDirectoryPicker({ mode: "read" });
+    const lastHandle = await loadWorkspaceHandle();
+    const handle = await window.showDirectoryPicker({
+      mode: "read",
+      ...(lastHandle ? { startIn: lastHandle } : {}),
+    });
     App.workspaceHandle = handle;
     App.workspaceName = handle.name;
     localStorage.setItem("wb-annotator-ws-name", handle.name);
+    await saveWorkspaceHandle(handle);
     await listWorkspaceFiles();
     renderWorkspaceStatus();
     toast(`已连接工作区：${handle.name}`);
@@ -2353,27 +2423,29 @@ async function loadFileFromWorkspace(idx) {
   if (!f) return;
   try {
     const file = await f.handle.getFile();
+    // 记录可定位的相对路径（目录名/文件名），导出给 AI 时能直接找文件
+    const relPath = App.workspaceName ? `${App.workspaceName}/${f.name}` : f.name;
     if (f.ext === "pdf") {
       const buf = await file.arrayBuffer();
       App._pdfData = { data: new Uint8Array(buf), pdfDoc: null };
       const title = f.name.replace(/\.pdf$/i, "");
-      startSession({ type: "pdf", title, numPages: 0, sourceFile: f.name });
+      startSession({ type: "pdf", title, numPages: 0, sourceFile: relPath });
       return;
     }
     const text = await file.text();
     if (f.ext === "md" || f.ext === "markdown") {
       const firstLine = text.split("\n").find(l => l.trim()) || f.name;
       const title = firstLine.replace(/^#+\s*/, "").slice(0, 60) || f.name;
-      startSession({ type: "markdown", content: text, title, sourceFile: f.name });
+      startSession({ type: "markdown", content: text, title, sourceFile: relPath });
     } else if (f.ext === "html" || f.ext === "htm") {
       const titleMatch = text.match(/<title>(.*?)<\/title>/i);
       const h1Match = text.match(/<h1[^>]*>(.*?)<\/h1>/i);
       const title = (titleMatch && titleMatch[1]) ||
                     (h1Match && h1Match[1].replace(/<[^>]+>/g, "")) ||
                     f.name;
-      startSession({ type: "html", content: text, title: title.slice(0, 60), sourceFile: f.name });
+      startSession({ type: "html", content: text, title: title.slice(0, 60), sourceFile: relPath });
     } else {
-      startSession({ type: "markdown", content: text, title: f.name, sourceFile: f.name });
+      startSession({ type: "markdown", content: text, title: f.name, sourceFile: relPath });
     }
   } catch (e) {
     toast("读取文件失败：" + e.message);
@@ -2385,6 +2457,7 @@ function disconnectWorkspace() {
   App.workspaceFiles = [];
   App.workspaceName = "";
   localStorage.removeItem("wb-annotator-ws-name");
+  clearWorkspaceHandle();
   $("#fileList").classList.add("hidden");
   renderWorkspaceStatus();
   toast("已断开工作区");
@@ -3733,6 +3806,13 @@ function buildExport() {
   const open = App.session.annotations.filter(a => a.status === "open");
   if (open.length === 0) return "（无待处理标注）\n";
   const lines = [];
+  // 文件来源信息（让 AI 能直接定位到标注的文件）
+  const src = App.session.source;
+  const fileRef = src.sourceFile || src.fileName || src.sourceUrl || src.url || src.title || "";
+  if (fileRef) {
+    lines.push(`文件：${fileRef}`);
+    lines.push("");
+  }
   open.forEach(a => {
     const summary = buildRevisionSummary(a);
     const anchor = pickAnchor(a);
@@ -4187,7 +4267,7 @@ function init() {
       status.innerHTML = `
         <span style="color:var(--text-muted);">上次使用：</span>
         <span class="ws-path">📁 ${escapeHtml(lastWs)}/</span>
-        <span style="font-size:11px;color:var(--text-subtle);">（需重新授权）</span>
+        <span style="font-size:11px;color:var(--text-subtle);">（点「选择工作区目录」将默认定位到此目录）</span>
       `;
       status.classList.remove("hidden");
     }
