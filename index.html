@@ -1648,7 +1648,7 @@ main {
 <body>
 <div id="app">
   <header>
-    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.4</span></h1>
+    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.4.1</span></h1>
     <div class="header-meta" id="headerMeta">未加载内容</div>
     <div class="actions">
       <button id="btnHistory" class="ghost" title="查看历史任务（标注会话列表）">📚 历史 <span id="historyBadge" class="hidden" style="background:var(--accent);color:white;font-size:10px;padding:1px 6px;border-radius:8px;margin-left:3px;"></span></button>
@@ -2031,6 +2031,7 @@ const TYPES = {
 const App = {
   session: null,
   currentSelection: null,
+  modalSelection: null,
   editingId: null,
   activeTab: "annotations",
   activeAnnId: null,
@@ -3588,6 +3589,9 @@ function hideTooltip() {
 /* ---------- Modal ---------- */
 function openAnnotationModal(ann) {
   App.editingId = ann ? ann.id : null;
+  // 新建标注时冻结当前选区。打开编辑器后，焦点切换或误点正文都可能清空
+  // currentSelection，保存时不能依赖这个实时状态。
+  App.modalSelection = ann ? null : App.currentSelection;
   $("#modalTitle").textContent = ann ? "编辑标注" : "新建标注";
   $("#modalDelete").classList.toggle("hidden", !ann);
 
@@ -3603,8 +3607,8 @@ function openAnnotationModal(ann) {
     $("#annVerify").value = ann.verify || "";
   } else {
     document.querySelector('input[name="annType"][value="comment"]').checked = true;
-    const q = App.currentSelection
-      ? (App.currentSelection.kind === "mark" ? formatMarkQuote(App.currentSelection) : App.currentSelection.text)
+    const q = App.modalSelection
+      ? (App.modalSelection.kind === "mark" ? formatMarkQuote(App.modalSelection) : App.modalSelection.text)
       : "";
     $("#quoteText").textContent = q;
     $("#quoteText").classList.toggle("empty", !q);
@@ -3691,6 +3695,7 @@ function closeAnnotationModal() {
   try { window.getSelection().removeAllRanges(); } catch (_) {}
   App.editingId = null;
   App.currentSelection = null;
+  App.modalSelection = null;
   // 清掉 pending mark（圈选了但取消保存的情况）
   renderMarkOverlay();
 }
@@ -3714,6 +3719,11 @@ function closeConfirm() {
 }
 
 function saveAnnotation() {
+  if (!App.session) {
+    toast("没有可保存的标注任务");
+    return;
+  }
+
   const type = document.querySelector('input[name="annType"]:checked').value;
   const comment = $("#annComment").value.trim();
   const proposed = $("#proposedText").value;
@@ -3727,18 +3737,23 @@ function saveAnnotation() {
 
   if (App.editingId) {
     const ann = App.session.annotations.find(a => a.id === App.editingId);
-    if (ann) {
-      ann.type = type;
-      ann.comment = comment;
-      ann.proposedText = proposed;
-      ann.aiQuestion = aiQ;
-      ann.verify = verify;
-      ann.updatedAt = Date.now();
+    if (!ann) {
+      toast("找不到要编辑的标注，请关闭后重试");
+      return;
     }
+    ann.type = type;
+    ann.comment = comment;
+    ann.proposedText = proposed;
+    ann.aiQuestion = aiQ;
+    ann.verify = verify;
+    ann.updatedAt = Date.now();
   } else {
-    if (!App.currentSelection) return;
+    const sel = App.currentSelection || App.modalSelection;
+    if (!sel) {
+      toast("找不到原选区，请关闭后重新选中文字");
+      return;
+    }
     const order = ++App.annCounter;
-    const sel = App.currentSelection;
     const ann = {
       id: uid(),
       order,
@@ -3770,16 +3785,20 @@ function saveAnnotation() {
     App.session.annotations.push(ann);
   }
 
+  const saved = App.editingId
+    ? App.session.annotations.find(a => a.id === App.editingId)
+    : App.session.annotations[App.session.annotations.length - 1];
+  const savedId = saved ? saved.id : null;
+  const savedOrder = saved ? saved.order : null;
   saveSession();
   closeAnnotationModal();
   render();
-  const last = App.editingId || App.session.annotations[App.session.annotations.length - 1].id;
   // 不再 scrollIntoView center — 避免把用户原本看的下一段文字滚走
   // 只闪一下标号颜色，让用户知道"这条保存好了"
-  flashAnnotationInContent(last, false);
+  if (savedId) flashAnnotationInContent(savedId, false);
   // 持续引导：告诉用户下一步该做什么
   const total = App.session.annotations.length;
-  toast(`✓ 标注 #${App.session.annotations[App.session.annotations.length - 1].order} 已保存 · 继续选中下一段文字添加 #${total + 1}`, 2800);
+  toast(`✓ 标注 #${savedOrder} 已保存 · 继续选中下一段文字添加 #${total + 1}`, 2800);
 }
 
 function deleteAnnotationById(id) {
