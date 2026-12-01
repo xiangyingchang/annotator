@@ -1648,7 +1648,7 @@ main {
 <body>
 <div id="app">
   <header>
-    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.4.1</span></h1>
+    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.4.2</span></h1>
     <div class="header-meta" id="headerMeta">未加载内容</div>
     <div class="actions">
       <button id="btnHistory" class="ghost" title="查看历史任务（标注会话列表）">📚 历史 <span id="historyBadge" class="hidden" style="background:var(--accent);color:white;font-size:10px;padding:1px 6px;border-radius:8px;margin-left:3px;"></span></button>
@@ -3989,10 +3989,49 @@ function reorderAnnotations() {
 function clearHighlights() {
   $$(".content-render mark.highlight, .content-render mark.flash").forEach(el => {
     const parent = el.parentNode;
+    if (!parent) return;
     while (el.firstChild) parent.insertBefore(el.firstChild, el);
     parent.removeChild(el);
-    parent.normalize();
   });
+  cleanupEmptyListArtifacts($("#contentRender"));
+}
+
+function cleanupEmptyListArtifacts(container) {
+  if (!container) return;
+  Array.from(container.querySelectorAll("li")).forEach(li => {
+    if (li.textContent.trim()) return;
+    if (li.querySelector("img, picture, svg, canvas, video, audio, iframe, table, pre")) return;
+    li.remove();
+  });
+}
+
+function wrapTextNodesInContent(nodes, startIdx, endIdx, markInfo) {
+  let acc = 0;
+  let firstMark = null;
+  for (const tn of nodes) {
+    const nodeStart = acc;
+    const nodeEnd = acc + tn.textContent.length;
+    acc = nodeEnd;
+
+    const localStart = Math.max(startIdx, nodeStart) - nodeStart;
+    const localEnd = Math.min(endIdx, nodeEnd) - nodeStart;
+    if (localEnd <= localStart || !tn.parentNode) continue;
+
+    const mark = document.createElement("mark");
+    mark.className = "highlight";
+    if (markInfo.order) mark.setAttribute("data-order", markInfo.order);
+    mark.setAttribute("title", markInfo.title);
+    try {
+      const range = document.createRange();
+      range.setStart(tn, localStart);
+      range.setEnd(tn, localEnd);
+      range.surroundContents(mark);
+      if (!firstMark) firstMark = mark;
+    } catch (e) {
+      // 某个文本节点包裹失败时继续处理其余节点，保留尽可能完整的定位。
+    }
+  }
+  return firstMark;
 }
 
 // 不清的版本：用于批量标（不互相覆盖）
@@ -4003,12 +4042,11 @@ function wrapTextInContent(text, order) {
   if (!text) return null;
   const container = $("#contentRender");
   if (!container) return null;
-  // 收集所有非 mark 内的 text node（按 DOM 顺序）
+  // 收集所有 text node（按 DOM 顺序）
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null, false);
   const nodes = [];
   let n;
   while ((n = walker.nextNode())) {
-    if (n.parentNode && n.parentNode.tagName === "MARK") continue;
     nodes.push(n);
   }
   if (!nodes.length) return null;
@@ -4036,44 +4074,27 @@ function wrapTextInContent(text, order) {
     if (startIdx < 0) return null;
     endIdx = startIdx + text.length;
   }
-  // 映射回 (startNode, startOffset) / (endNode, endOffset)
-  let acc = 0, startNode = null, startOffset = 0, endNode = null, endOffset = 0;
+  // 确认起止位置都落在文本节点范围内
+  let acc = 0, startNode = null, endNode = null;
   for (const tn of nodes) {
     const len = tn.textContent.length;
     if (!startNode && acc + len > startIdx) {
       startNode = tn;
-      startOffset = startIdx - acc;
     }
     if (acc + len >= endIdx) {
       endNode = tn;
-      endOffset = endIdx - acc;
       break;
     }
     acc += len;
   }
   if (!startNode || !endNode) return null;
-  // 构造 range（可能跨节点）
-  const range = document.createRange();
   try {
-    range.setStart(startNode, startOffset);
-    range.setEnd(endNode, endOffset);
-  } catch (e) { return null; }
-  // 创建 mark
-  const mark = document.createElement("mark");
-  mark.className = "highlight";
-  if (order) mark.setAttribute("data-order", order);
-  mark.setAttribute("title", `标注 #${order}：${text.slice(0, 30)}${text.length > 30 ? "…" : ""}`);
-  try {
-    // surroundContents 在跨节点时会抛；改用 extractContents 拆出内容后塞进 mark
-    // 然后把 mark 插回原 range 位置。endNode === startNode 时退化为单节点环绕
-    if (startNode === endNode) {
-      range.surroundContents(mark);
-    } else {
-      const frag = range.extractContents();
-      mark.appendChild(frag);
-      range.insertNode(mark);
-    }
-    return mark;
+    // <mark> 不能跨越 <li> / <p> 等块级边界，否则浏览器会重建列表并留下
+    // 空列表项。这里只包裹每个文本节点内的命中片段，块结构保持原样。
+    return wrapTextNodesInContent(nodes, startIdx, endIdx, {
+      order,
+      title: `标注 #${order}：${text.slice(0, 30)}${text.length > 30 ? "…" : ""}`
+    });
   } catch (e) {
     return null;
   }
@@ -4096,7 +4117,6 @@ function fuzzyLocateInContent(ann) {
   const nodes = [];
   let n;
   while ((n = walker.nextNode())) {
-    if (n.parentNode && n.parentNode.tagName === "MARK") continue;
     nodes.push(n);
   }
   if (!nodes.length) return null;
@@ -4127,39 +4147,24 @@ function fuzzyLocateInContent(ann) {
     }
     if (!startNode) continue;
     // 围绕命中点造一个 30 字符的 mark（让用户视觉确认"是不是这一段"）
-    // endNode 可能跨节点 → 同样用 extractContents 兜底
     const MARK_LEN = 30;
     const endIdx = Math.min(fullText.length, idx + seed.length + MARK_LEN);
-    let endNode = null, endOffset = 0;
+    let endNode = null;
     acc = 0;
     for (const tn of nodes) {
       const len = tn.textContent.length;
       if (acc + len >= endIdx) {
         endNode = tn;
-        endOffset = endIdx - acc;
         break;
       }
       acc += len;
     }
     if (!endNode) continue;
-    const range = document.createRange();
     try {
-      range.setStart(startNode, startOffset);
-      range.setEnd(endNode, endOffset);
-    } catch (e) { continue; }
-    const mark = document.createElement("mark");
-    mark.className = "highlight";
-    if (ann.order) mark.setAttribute("data-order", ann.order);
-    mark.setAttribute("title", `标注 #${ann.order}（模糊定位，原文已变动，请人工确认）`);
-    try {
-      if (startNode === endNode) {
-        range.surroundContents(mark);
-      } else {
-        const frag = range.extractContents();
-        mark.appendChild(frag);
-        range.insertNode(mark);
-      }
-      return mark;
+      return wrapTextNodesInContent(nodes, idx, endIdx, {
+        order: ann.order,
+        title: `标注 #${ann.order}（模糊定位，原文已变动，请人工确认）`
+      });
     } catch (e) { continue; }
   }
   return null;
@@ -4213,12 +4218,8 @@ function highlightAnnotationInContent(id) {
 // 把所有已标的位置都加上持久 mark + data-order，让用户随时知道哪些已标
 function renderAllHighlights() {
   if (!App.session) return;
-  // 先清掉所有 flash/highlight
-  $$(".content-render mark.highlight, .content-render mark.flash").forEach(el => {
-    const parent = el.parentNode;
-    while (el.firstChild) parent.insertBefore(el.firstChild, el);
-    parent.removeChild(el);
-  });
+  // 先清掉所有 flash/highlight，并移除旧逻辑留下的空列表项
+  clearHighlights();
   const container = $("#contentRender");
   if (!container) return;
   // 只标 text 类型的（mark 类型由 overlay 渲染，不进文本 mark）
