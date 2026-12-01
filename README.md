@@ -9,8 +9,9 @@ A zero-dependency, single-file HTML tool for marking up text — selections, mar
 - **零依赖**：单文件 HTML，可直接 `python3 -m http.server` 本地起服务，或下载后双击打开
 - **6 种标注类型**：批注 / 替换 / 删除 / 插入 / 圈选（矩形/箭头） / 提问 AI
 - **AI 导出友好**：默认导出格式（`标注 #N @"锚点" → 修改说明`）是按"让 AI 拿到后能秒级定位"设计的，避开坐标黑盒
-- **多会话管理**：所有数据存 localStorage，可同时维护多份独立 PRD / 文档 / 草稿
+- **多会话管理**：所有数据存 localStorage，可同时维护多份独立 PRD / 文档 / 草稿；历史任务支持勾选后批量删除
 - **本地工作区**（v2.1+）：File System Access API 直连本地文件夹，修改实时落盘
+- **源文件更新提醒**（v4.4+）：工作区中的 Markdown / HTML / PDF 发生变化时，重新打开或手动重读会提示刷新，确认后清空旧标注并加载最新内容
 - **Markdown / HTML / URL 三种输入**：粘贴、加载示例、抓取远程页（CORS 受限则自动降级为 iframe）
 - **AI 回应回贴**：把 AI 的修改粘回，工具自动识别并勾选完成项
 

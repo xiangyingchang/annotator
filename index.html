@@ -599,6 +599,49 @@ main {
   color: white;
   border-color: var(--danger);
 }
+.history-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px 0;
+  flex-wrap: wrap;
+}
+.history-toolbar .history-selection-summary {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-right: auto;
+}
+.history-toolbar button {
+  font-size: 12px;
+  padding: 5px 10px;
+}
+.history-toolbar .history-delete-selected {
+  color: var(--danger);
+}
+.history-toolbar .history-delete-selected:disabled {
+  color: var(--text-subtle);
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.history-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.history-select input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.history-item.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
 
 .save-indicator {
   display: inline-flex;
@@ -1605,11 +1648,12 @@ main {
 <body>
 <div id="app">
   <header>
-    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.3</span></h1>
+    <h1>标注与修订 <span style="font-size:11px;font-weight:500;color:var(--accent);background:var(--accent-bg);padding:2px 8px;border-radius:10px;margin-left:6px;vertical-align:middle;letter-spacing:0.02em;">v4.4</span></h1>
     <div class="header-meta" id="headerMeta">未加载内容</div>
     <div class="actions">
       <button id="btnHistory" class="ghost" title="查看历史任务（标注会话列表）">📚 历史 <span id="historyBadge" class="hidden" style="background:var(--accent);color:white;font-size:10px;padding:1px 6px;border-radius:8px;margin-left:3px;"></span></button>
       <button id="btnNew" class="ghost" title="新建会话（不会删除历史）">新建</button>
+      <button id="btnReloadSource" class="ghost" title="重新读取当前文档源文件，更新内容或重新加载">↻ 重新读取文档</button>
       <button id="btnImport" class="ghost" title="从 JSON 恢复">导入</button>
       <button id="btnExportJson" class="ghost" title="保存为 JSON 备份">保存</button>
       <button id="btnExport" class="primary" title="导出给 AI 的结构化报告">导出给 AI</button>
@@ -1700,8 +1744,9 @@ main {
 
         <div class="welcome-pane hidden" data-welcome-pane="history">
           <p style="font-size:13px;color:var(--text-muted);margin:8px 0 14px 0;">
-            这里是所有保存过的标注任务，按最近修改时间倒序。点"打开"继续标注，点"×"删除。
+            这里是所有保存过的标注任务，按最近修改时间倒序。点"打开"继续标注，点"×"删除；也可以进入选择模式批量删除。
           </p>
+          <div id="historyToolbar" class="history-toolbar hidden"></div>
           <div id="historyList" class="history-list"></div>
         </div>
       </div>
@@ -1993,6 +2038,9 @@ const App = {
   workspaceHandle: null,
   workspaceName: "",
   workspaceFiles: [],
+  historySelectionMode: false,
+  historySelectedIds: new Set(),
+  historySelectionReturnScroll: null,
   lastSaveTime: 0,
   lastBackupTime: 0
 };
@@ -2427,25 +2475,36 @@ async function loadFileFromWorkspace(idx) {
     const relPath = App.workspaceName ? `${App.workspaceName}/${f.name}` : f.name;
     if (f.ext === "pdf") {
       const buf = await file.arrayBuffer();
-      App._pdfData = { data: new Uint8Array(buf), pdfDoc: null };
+      const pdfData = new Uint8Array(buf);
+      const sourceFingerprint = await getPdfSourceFingerprint(file, pdfData);
+      App._pdfData = { data: pdfData, pdfDoc: null };
       const title = f.name.replace(/\.pdf$/i, "");
-      startSession({ type: "pdf", title, numPages: 0, sourceFile: relPath });
+      startSession({
+        type: "pdf", title, numPages: 0, sourceFile: relPath,
+        sourceSize: file.size, sourceMtime: file.lastModified
+      }, sourceFingerprint);
       return;
     }
     const text = await file.text();
+    const sourceFingerprint = await getMarkdownSourceFingerprint(file, text);
+    const sourceMeta = {
+      sourceFile: relPath,
+      sourceSize: file.size,
+      sourceMtime: file.lastModified
+    };
     if (f.ext === "md" || f.ext === "markdown") {
       const firstLine = text.split("\n").find(l => l.trim()) || f.name;
       const title = firstLine.replace(/^#+\s*/, "").slice(0, 60) || f.name;
-      startSession({ type: "markdown", content: text, title, sourceFile: relPath });
+      startSession({ type: "markdown", content: text, title, ...sourceMeta }, sourceFingerprint);
     } else if (f.ext === "html" || f.ext === "htm") {
       const titleMatch = text.match(/<title>(.*?)<\/title>/i);
       const h1Match = text.match(/<h1[^>]*>(.*?)<\/h1>/i);
       const title = (titleMatch && titleMatch[1]) ||
                     (h1Match && h1Match[1].replace(/<[^>]+>/g, "")) ||
                     f.name;
-      startSession({ type: "html", content: text, title: title.slice(0, 60), sourceFile: relPath });
+      startSession({ type: "html", content: text, title: title.slice(0, 60), ...sourceMeta }, sourceFingerprint);
     } else {
-      startSession({ type: "markdown", content: text, title: f.name, sourceFile: relPath });
+      startSession({ type: "markdown", content: text, title: f.name, ...sourceMeta }, sourceFingerprint);
     }
   } catch (e) {
     toast("读取文件失败：" + e.message);
@@ -2461,6 +2520,198 @@ function disconnectWorkspace() {
   $("#fileList").classList.add("hidden");
   renderWorkspaceStatus();
   toast("已断开工作区");
+}
+
+function getSessionSourceLabel(source) {
+  if (!source) return "未知";
+  return source.sourceFile || source.fileName || source.sourceUrl || source.url || source.title || "未知";
+}
+
+function isWorkspaceHandleBoundTo(source) {
+  if (!source || !App.workspaceHandle || !App.workspaceName) return false;
+  if (!source.sourceFile || source.sourceFile.endsWith("/")) return false;
+  return source.sourceFile.startsWith(`${App.workspaceName}/`);
+}
+
+async function findWorkspaceFile(source) {
+  if (!isWorkspaceHandleBoundTo(source)) return null;
+  const fileName = source.sourceFile.split("/").pop();
+  if (!fileName) return null;
+  try {
+    return await App.workspaceHandle.getFileHandle(fileName);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function hashPdfBytes(bytes) {
+  try {
+    if (window.crypto && crypto.subtle) {
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+    }
+  } catch (e) { /* 降级到字符串 hash */ }
+  let hash = "pdf:";
+  for (let i = 0; i < bytes.length; i++) {
+    hash = (hash + bytes[i].toString(16)).slice(-64);
+  }
+  return hash;
+}
+
+function clearSessionAnnotations(session) {
+  session.annotations = [];
+  session.revisions = [];
+  session.aiResponses = [];
+}
+
+async function refreshCurrentSessionFromWorkspace(force = false) {
+  if (!App.session) return { status: "no-session" };
+  const source = App.session.source || {};
+  if (!source.sourceFile) return { status: "not-file" };
+  if (App.workspaceHandle) {
+    const fileHandle = await findWorkspaceFile(source);
+    if (!fileHandle) return { status: "missing", path: getSessionSourceLabel(source) };
+    return refreshCurrentSessionFromFileHandle(fileHandle, force);
+  }
+  if (source.sourceFile) return { status: "needs-workspace", path: source.sourceFile };
+  return { status: "not-workspace" };
+}
+
+async function refreshCurrentSessionFromFileHandle(fileHandle, force = false) {
+  if (!App.session) return { status: "no-session" };
+  const source = App.session.source || {};
+  const file = await fileHandle.getFile();
+  const isPdf = source.type === "pdf" || /\.pdf$/i.test(file.name);
+  const metaMatches =
+    source.sourceSize === file.size &&
+    source.sourceMtime === file.lastModified;
+
+  if (isPdf) {
+    const buffer = new Uint8Array(await file.arrayBuffer());
+    const fingerprint = await getPdfSourceFingerprint(file, buffer);
+    const oldFingerprint = App.session.sourceFingerprint || "";
+    if (metaMatches && oldFingerprint === fingerprint) {
+      return { status: "unchanged", file, content: buffer, fingerprint };
+    }
+    if (!force && App.session.sourceDeferredFingerprint === fingerprint) {
+      return { status: "unchanged", file, content: buffer, fingerprint };
+    }
+    return { status: "changed", file, content: buffer, fingerprint };
+  }
+
+  const content = await file.text();
+  const statFingerprint = getSourceStatFingerprint(file);
+  const fingerprint = await getMarkdownSourceFingerprint(file, content);
+  const oldFingerprint = App.session.sourceFingerprint || "";
+  const hasStoredFingerprint = !!oldFingerprint;
+  const oldFingerprintIsStatOnly = /^size:\d+;mtime:\d+$/.test(oldFingerprint);
+  const oldFingerprintIsLegacyHash =
+    oldFingerprint.startsWith("size:") &&
+    oldFingerprint.includes(";hash:") &&
+    !oldFingerprint.includes(";hash:sha256:");
+  let changed;
+  if (!hasStoredFingerprint) {
+    changed = !metaMatches;
+  } else if (oldFingerprintIsStatOnly) {
+    changed = oldFingerprint !== statFingerprint;
+  } else if (oldFingerprintIsLegacyHash && metaMatches) {
+    changed = false;
+  } else {
+    changed = oldFingerprint !== fingerprint;
+  }
+  if (!changed && oldFingerprintIsLegacyHash) {
+    App.session.sourceFingerprint = fingerprint;
+  }
+  if (!changed) {
+    return { status: "unchanged", file, content, fingerprint };
+  }
+  if (!force && App.session.sourceDeferredFingerprint === fingerprint) {
+    return { status: "unchanged", file, content, fingerprint };
+  }
+  return {
+    status: "changed",
+    file,
+    content,
+    fingerprint,
+    sourceMeta: { sourceSize: file.size, sourceMtime: file.lastModified }
+  };
+}
+
+function applyRefreshedSource(result, mode = "replace") {
+  if (!App.session || !result || result.status !== "changed") return null;
+  const source = App.session.source || {};
+  if (mode === "discard") {
+    App.session.sourceDeferredFingerprint = result.fingerprint;
+    return null;
+  }
+
+  source.sourceSize = result.file.size;
+  source.sourceMtime = result.file.lastModified;
+  App.session.sourceFingerprint = result.fingerprint;
+  delete App.session.sourceDeferredFingerprint;
+  if (App.editingId || !$("#annModal").classList.contains("hidden")) {
+    closeAnnotationModal();
+  }
+  clearSessionAnnotations(App.session);
+  App.annCounter = 0;
+  App.activeAnnId = null;
+  App.currentSelection = null;
+
+  if (source.type === "pdf") {
+    App._pdfData = { data: result.content, pdfDoc: null };
+  } else if (source.type === "html" || source.type === "markdown" || source.type === "url") {
+    source.content = result.content;
+  }
+
+  const $content = $("#contentRender");
+  if ($content) {
+    $content.innerHTML = "";
+    $content.dataset.loaded = "";
+  }
+  return result;
+}
+
+function confirmDocumentRefresh(result) {
+  if (!App.session) return;
+  const source = App.session.source || {};
+  const title = source.title || source.sourceFile || "当前文档";
+  const annCount = (App.session.annotations || []).length;
+  showConfirm({
+    title: "文档已更新，是否刷新？",
+    message: `「${truncate(title, 36)}」的源文件已经更新。刷新会加载新内容，并删除当前 ${annCount} 条标注、修订记录和 AI 对话。`,
+    hint: "选择「暂不刷新」：保留当前内容和标注继续工作，稍后可通过「重新读取文档」再次检查。",
+    okText: "刷新并清空标注",
+    cancelText: "暂不刷新",
+    onOk: () => {
+      const session = App.session;
+      const refreshResult = applyRefreshedSource(result, "replace");
+      if (App.session === session && refreshResult) {
+        saveSession();
+        enterWorkspace();
+        toast("已加载最新文档，原有标注已清空");
+      }
+    },
+    onCancel: () => {
+      applyRefreshedSource(result, "discard");
+      saveSession();
+      render();
+      toast("未刷新文档，标注已保留");
+    }
+  });
+}
+
+async function checkSessionSourceOnBoot(session) {
+  if (!session || !App.workspaceHandle) return;
+  try {
+    const fileHandle = session.source && session.source.sourceFile
+      ? await findWorkspaceFile(session.source)
+      : null;
+    if (!fileHandle) return;
+    const result = await refreshCurrentSessionFromFileHandle(fileHandle);
+    if (result.status === "changed") confirmDocumentRefresh(result);
+  } catch (e) {
+    console.warn("检查源文件更新失败：", e);
+  }
 }
 
 /* ---------- Sample content ---------- */
@@ -2505,7 +2756,61 @@ const SAMPLES = {
 };
 
 /* ---------- Session management ---------- */
-function startSession(source) {
+function hashString(value) {
+  const text = String(value || "");
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+async function hashBytesSha256(bytes) {
+  try {
+    if (window.crypto && crypto.subtle) {
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+    }
+  } catch (e) { /* 降级到字符串 hash */ }
+  return null;
+}
+
+function getSourceFingerprint(source, content) {
+  return getSourceFingerprintWithHash(source, hashString(content || ""));
+}
+
+function getSourceFingerprintWithHash(source, hash) {
+  const size = source && source.sourceSize != null ? source.sourceSize : "?";
+  const mtime = source && source.sourceMtime != null ? source.sourceMtime : "?";
+  return `size:${size};mtime:${mtime};hash:${hash}`;
+}
+
+async function getPdfSourceFingerprint(file, bytes) {
+  return getSourceFingerprintWithHash(
+    { sourceSize: file.size, sourceMtime: file.lastModified },
+    await hashPdfBytes(bytes)
+  );
+}
+
+async function getMarkdownSourceFingerprint(file, content) {
+  const sha256 = await hashBytesSha256(new TextEncoder().encode(content || ""));
+  return sha256
+    ? getSourceFingerprintWithHash(
+        { sourceSize: file.size, sourceMtime: file.lastModified },
+        `sha256:${sha256}`
+      )
+    : getSourceFingerprint(
+        { sourceSize: file.size, sourceMtime: file.lastModified },
+        content
+      );
+}
+
+function getSourceStatFingerprint(file) {
+  return `size:${file.size};mtime:${file.lastModified}`;
+}
+
+function startSession(source, sourceFingerprint) {
   App.session = {
     id: uid(),
     createdAt: Date.now(),
@@ -2513,7 +2818,12 @@ function startSession(source) {
     source,
     annotations: [],
     revisions: [],
-    aiResponses: []
+    aiResponses: [],
+    sourceFingerprint: sourceFingerprint || (
+      source
+        ? getSourceFingerprint(source, source.content)
+        : null
+    )
   };
   App.annCounter = 0;
   saveSession();
@@ -2546,10 +2856,13 @@ function deleteSession(id) {
   if (!sess) { renderHistoryList(); return; }
   const title = (sess.source && sess.source.title) || "未命名";
   const annCount = (sess.annotations || []).length;
+  const deletingCurrent = !!App.session && App.session.id === id;
   showConfirm({
     title: "删除这条标注记录？",
     message: `「${truncate(title, 30)}」的文档内容和 ${annCount} 条标注将永久删除。`,
-    hint: "建议先到当前任务点「保存」导出 JSON 备份。",
+    hint: deletingCurrent
+      ? "这是当前正在使用的任务，删除后会回到欢迎页。建议先点「保存」导出 JSON 备份。"
+      : "建议先到当前任务点「保存」导出 JSON 备份。",
     okText: "确认删除",
     onOk: () => {
       const newList = loadAllSessions().filter(s => s.id !== id);
@@ -2558,7 +2871,9 @@ function deleteSession(id) {
       if (App.session && App.session.id === id) {
         App.session = null;
         App.annCounter = 0;
+        App.editingId = null;
         setCurrentSessionId(null);
+        $("#annModal").classList.add("hidden");
         const $content = $("#contentRender");
         if ($content) { $content.innerHTML = ""; $content.dataset.loaded = ""; }
         $("#welcome").classList.remove("hidden");
@@ -2572,6 +2887,135 @@ function deleteSession(id) {
   });
 }
 
+function setHistorySelectionMode(enabled) {
+  App.historySelectionMode = !!enabled;
+  if (!enabled) App.historySelectedIds.clear();
+  renderHistoryList();
+}
+
+function renderHistoryToolbar(list) {
+  const $toolbar = $("#historyToolbar");
+  if (!$toolbar) return;
+  if (!$toolbar.dataset.bound) {
+    _bindHistoryToolbar($toolbar);
+    $toolbar.dataset.bound = "1";
+  }
+  $toolbar.innerHTML = App.historySelectionMode
+    ? `
+      <label class="history-select">
+        <input type="checkbox" id="historySelectAll">
+        <span>全选</span>
+      </label>
+      <span id="historySelectionSummary" class="history-selection-summary"></span>
+      <button id="historyDeleteSelected" class="ghost history-delete-selected">删除选中</button>
+      <button id="historyExitSelection" class="ghost">退出选择</button>
+    `
+    : `
+      <button id="historyStartSelection" class="ghost">选择并批量删除</button>
+    `;
+  $toolbar.classList.remove("hidden");
+  if (!App.historySelectionMode) return;
+
+  const visibleIds = new Set(list.map(s => s.id));
+  [...App.historySelectedIds].forEach(id => {
+    if (!visibleIds.has(id)) App.historySelectedIds.delete(id);
+  });
+  const selectedCount = App.historySelectedIds.size;
+  const allSelected = list.length > 0 && list.every(s => App.historySelectedIds.has(s.id));
+  const $summary = $("#historySelectionSummary");
+  const $selectAll = $("#historySelectAll");
+  const $deleteSelected = $("#historyDeleteSelected");
+  if ($summary) $summary.textContent = selectedCount > 0 ? `已选 ${selectedCount} 个任务` : "请选择要删除的任务";
+  if ($selectAll) {
+    $selectAll.checked = allSelected;
+    $selectAll.indeterminate = selectedCount > 0 && !allSelected;
+  }
+  if ($deleteSelected) {
+    $deleteSelected.disabled = selectedCount === 0;
+    $deleteSelected.textContent = selectedCount > 0 ? `删除选中 (${selectedCount})` : "删除选中";
+  }
+}
+
+function _bindHistoryToolbar(toolbar) {
+  toolbar.addEventListener("change", e => {
+    if (e.target && e.target.id === "historySelectAll") {
+      if (e.target.checked) {
+        loadAllSessions().forEach(s => App.historySelectedIds.add(s.id));
+      } else {
+        App.historySelectedIds.clear();
+      }
+      renderHistoryList();
+    }
+  });
+  toolbar.addEventListener("click", e => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    if (btn.id === "historyExitSelection") {
+      setHistorySelectionMode(false);
+    } else if (btn.id === "historyDeleteSelected") {
+      deleteSelectedSessions();
+    } else if (btn.id === "historyStartSelection") {
+      setHistorySelectionMode(true);
+    }
+  });
+}
+
+function deleteSelectedSessions() {
+  const ids = [...App.historySelectedIds];
+  if (ids.length === 0) {
+    toast("请先选择要删除的任务");
+    return;
+  }
+  const $historyList = $("#historyList");
+  App.historySelectionReturnScroll = $historyList ? $historyList.scrollTop : null;
+  const currentId = (App.session && App.session.id) || getCurrentSessionId();
+  const includesCurrent = !!currentId && ids.includes(currentId);
+  showConfirm({
+    title: `批量删除 ${ids.length} 个标注任务？`,
+    message: `已选中的 ${ids.length} 个历史任务的文档内容和标注将永久删除，无法恢复。`,
+    hint: includesCurrent
+      ? "当前正在使用的任务也在选择中，删除后会回到欢迎页。建议先导出需要保留任务的 JSON 备份。"
+      : "建议先到需要保留的任务点「保存」导出 JSON 备份。",
+    okText: `删除 ${ids.length} 个任务`,
+    onOk: () => {
+      const selected = new Set(ids);
+      const list = loadAllSessions();
+      const removed = list.filter(s => selected.has(s.id));
+      const next = list.filter(s => !selected.has(s.id));
+      if (next.length === list.length) {
+        App.historySelectedIds.clear();
+        App.historySelectionMode = false;
+        renderHistoryList();
+        toast("所选任务已不存在，请刷新后再试");
+        return;
+      }
+      saveAllSessions(next);
+      if (currentId && selected.has(currentId)) {
+        App.session = null;
+        App.annCounter = 0;
+        App.editingId = null;
+        setCurrentSessionId(null);
+        $("#annModal").classList.add("hidden");
+        const $content = $("#contentRender");
+        if ($content) { $content.innerHTML = ""; $content.dataset.loaded = ""; }
+        $("#welcome").classList.remove("hidden");
+        $("#sidebar").classList.add("hidden");
+        $("#contentArea").classList.add("hidden");
+        updateHeaderMeta();
+      }
+      const removedCurrent = !!currentId && selected.has(currentId);
+      App.historySelectedIds.clear();
+      App.historySelectionMode = false;
+      renderHistoryList();
+      if (App.historySelectionReturnScroll != null && $("#historyList")) {
+        $("#historyList").scrollTop = App.historySelectionReturnScroll;
+      }
+      App.historySelectionReturnScroll = null;
+      toast(removedCurrent ? `已删除 ${removed.length} 个任务，当前任务已关闭` : `已删除 ${removed.length} 个任务`);
+    }
+  });
+}
+
 function renderHistoryList() {
   const $container = $("#historyList");
   if (!$container) return;
@@ -2579,6 +3023,10 @@ function renderHistoryList() {
     (a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0)
   );
   if (list.length === 0) {
+    App.historySelectionMode = false;
+    App.historySelectedIds.clear();
+    const $toolbar = $("#historyToolbar");
+    if ($toolbar) $toolbar.classList.add("hidden");
     $container.innerHTML = `
       <div class="history-empty">
         <div style="font-size:32px;opacity:0.4;margin-bottom:8px;">📚</div>
@@ -2593,6 +3041,7 @@ function renderHistoryList() {
   const typeLabels = {
     markdown: "MD", html: "HTML", sample: "示例", url: "URL", "url-iframe": "URL", pdf: "PDF"
   };
+  renderHistoryToolbar(list);
   $container.innerHTML = list.map(s => {
     const src = s.source || {};
     const title = escapeHtml(src.title || "未命名文档");
@@ -2604,9 +3053,16 @@ function renderHistoryList() {
     const time = s.updatedAt || s.createdAt || 0;
     const timeStr = formatTime(time);
     const isCurrent = s.id === currentId;
+    const selected = App.historySelectedIds.has(s.id);
+    const selectionControl = App.historySelectionMode ? `
+      <label class="history-select" title="选择此任务">
+        <input type="checkbox" class="history-select-checkbox" data-session-id="${s.id}" ${selected ? "checked" : ""}>
+        <span>选择</span>
+      </label>` : "";
     return `
-      <div class="history-item ${isCurrent ? 'is-current' : ''}">
-        <div class="history-main" data-session-id="${s.id}">
+      <div class="history-item ${isCurrent ? 'is-current' : ''} ${selected ? 'is-selected' : ''}">
+        ${selectionControl}
+        <div class="history-main" data-session-id="${s.id}" ${App.historySelectionMode ? 'role="button" tabindex="0"' : ""}>
           <div class="history-title">${title}</div>
           <div class="history-meta">
             <span class="history-type">${typeLabel}</span>
@@ -2617,12 +3073,13 @@ function renderHistoryList() {
             ${isCurrent ? '<span class="current-badge">当前</span>' : ''}
           </div>
         </div>
-        <div class="history-actions">
-          <button class="history-open primary" data-session-id="${s.id}">
-            ${isCurrent ? '继续标注' : '打开'}
-          </button>
-          <button class="history-delete ghost" data-session-id="${s.id}" title="删除">×</button>
-        </div>
+        ${App.historySelectionMode ? "" : `
+          <div class="history-actions">
+            <button class="history-open primary" data-session-id="${s.id}">
+              ${isCurrent ? '继续标注' : '打开'}
+            </button>
+            <button class="history-delete ghost" data-session-id="${s.id}" title="删除">×</button>
+          </div>`}
       </div>`;
   }).join("");
   // 事件绑定
@@ -2640,8 +3097,31 @@ function renderHistoryList() {
   });
   // 点击整行（标题区）也打开
   $$('.history-main').forEach(el => {
-    el.addEventListener('click', () => openSession(el.dataset.sessionId));
+    el.addEventListener('click', () => {
+      if (App.historySelectionMode) {
+        toggleHistorySelection(el.dataset.sessionId);
+      } else {
+        openSession(el.dataset.sessionId);
+      }
+    });
+    el.addEventListener('keydown', e => {
+      if (!App.historySelectionMode || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      toggleHistorySelection(el.dataset.sessionId);
+    });
   });
+  $$('.history-select-checkbox').forEach(input => {
+    input.addEventListener("change", e => {
+      toggleHistorySelection(e.target.dataset.sessionId, e.target.checked);
+    });
+  });
+}
+
+function toggleHistorySelection(id, forceValue) {
+  const next = typeof forceValue === "boolean" ? forceValue : !App.historySelectedIds.has(id);
+  if (next) App.historySelectedIds.add(id);
+  else App.historySelectedIds.delete(id);
+  renderHistoryList();
 }
 
 function enterWorkspace() {
@@ -2901,9 +3381,22 @@ function waitPdfjsReady() {
 async function loadPdfFile(file) {
   toast("正在读取 PDF…", 1500);
   const buf = await file.arrayBuffer();
-  App._pdfData = { data: new Uint8Array(buf), pdfDoc: null };
+  const pdfData = new Uint8Array(buf);
+  const sourceFingerprint = await getPdfSourceFingerprint(file, pdfData);
+  App._pdfData = { data: pdfData, pdfDoc: null };
   const title = file.name.replace(/\.pdf$/i, "");
-  startSession({ type: "pdf", title, numPages: 0, fileName: file.name });
+  if (App.workspaceHandle) {
+    const relPath = `${App.workspaceName}/${file.name}`;
+    startSession({
+      type: "pdf", title, numPages: 0, sourceFile: relPath,
+      sourceSize: file.size, sourceMtime: file.lastModified
+    }, sourceFingerprint);
+    return;
+  }
+  startSession({
+    type: "pdf", title, numPages: 0, fileName: file.name,
+    sourceSize: file.size, sourceMtime: file.lastModified
+  }, sourceFingerprint);
 }
 
 async function renderPdfDocument(render) {
@@ -3203,17 +3696,21 @@ function closeAnnotationModal() {
 }
 
 let _confirmCallback = null;
-function showConfirm({ title = "确认操作", message = "", hint = "", okText = "确认", onOk }) {
+let _confirmCancelCallback = null;
+function showConfirm({ title = "确认操作", message = "", hint = "", okText = "确认", cancelText = "取消", onOk, onCancel }) {
   $("#confirmTitle").textContent = title;
   $("#confirmMessage").textContent = message;
   $("#confirmHint").textContent = hint;
   $("#confirmOk").textContent = okText;
+  $("#confirmCancel").textContent = cancelText;
   _confirmCallback = onOk || null;
+  _confirmCancelCallback = onCancel || null;
   $("#confirmModal").classList.remove("hidden");
 }
 function closeConfirm() {
   $("#confirmModal").classList.add("hidden");
   _confirmCallback = null;
+  _confirmCancelCallback = null;
 }
 
 function saveAnnotation() {
@@ -4009,7 +4506,51 @@ function init() {
     }
   });
 
-  $("#confirmCancel").addEventListener("click", closeConfirm);
+  $("#btnReloadSource").addEventListener("click", async () => {
+    if (!App.session) {
+      toast("请先打开一个任务");
+      return;
+    }
+    const source = App.session.source || {};
+    if (!source.sourceFile) {
+      toast("当前文档不是本地文件；粘贴内容或示例请在欢迎页重新加载");
+      return;
+    }
+    try {
+      if (!App.workspaceHandle) {
+        const handle = await loadWorkspaceHandle();
+        if (handle && await handle.queryPermission({ mode: "read" }) === "granted") {
+          App.workspaceHandle = handle;
+          App.workspaceName = handle.name;
+          await listWorkspaceFiles();
+          renderWorkspaceStatus();
+        }
+      }
+      const result = await refreshCurrentSessionFromWorkspace();
+      if (result.status === "unchanged") {
+        toast("文档没有更新");
+      } else if (result.status === "changed") {
+        confirmDocumentRefresh(result);
+      } else if (result.status === "needs-workspace") {
+        toast("请先在欢迎页重新连接原工作区目录，然后再读取文档", 3500);
+      } else if (result.status === "missing") {
+        toast("原工作区里找不到这个文件，请检查文件是否改名或移走", 3500);
+      } else {
+        toast("当前文档无法从本地文件重新读取");
+      }
+    } catch (e) {
+      console.error("重新读取文档失败", e);
+      toast("重新读取失败：" + e.message, 3500);
+    }
+  });
+
+  $("#confirmCancel").addEventListener("click", () => {
+    const cb = _confirmCancelCallback;
+    closeConfirm();
+    if (typeof cb === "function") {
+      try { cb(); } catch (e) { console.error(e); toast("操作失败：" + e.message, 4000); }
+    }
+  });
   $("#confirmOk").addEventListener("click", () => {
     const cb = _confirmCallback;
     closeConfirm();
@@ -4018,7 +4559,12 @@ function init() {
     }
   });
   $("#confirmModal").addEventListener("click", e => {
-    if (e.target === $("#confirmModal")) closeConfirm();
+    if (e.target !== $("#confirmModal")) return;
+    const cb = _confirmCancelCallback;
+    closeConfirm();
+    if (typeof cb === "function") {
+      try { cb(); } catch (err) { console.error(err); toast("操作失败：" + err.message, 4000); }
+    }
   });
 
   $("#btnExportJson").addEventListener("click", () => {
@@ -4236,15 +4782,23 @@ function init() {
    const reader = new FileReader();
    reader.onload = ev => {
      const text = ev.target.result;
-      if (file.name.endsWith(".md") || file.type.includes("markdown")) {
-        startSession({ type: "markdown", content: text, title: file.name });
-      } else if (file.name.endsWith(".html") || file.name.endsWith(".htm")) {
-        const titleMatch = text.match(/<title>(.*?)<\/title>/i);
-        const title = (titleMatch && titleMatch[1]) || file.name;
-        startSession({ type: "html", content: text, title: title.slice(0, 60) });
-      } else {
-        startSession({ type: "markdown", content: text, title: file.name });
-      }
+      const sourceMeta = {
+        sourceFile: App.workspaceName ? `${App.workspaceName}/${file.name}` : file.name,
+        sourceSize: file.size,
+        sourceMtime: file.lastModified
+      };
+      const launch = sourceFingerprint => {
+        if (file.name.endsWith(".md") || file.type.includes("markdown")) {
+          startSession({ type: "markdown", content: text, title: file.name, ...sourceMeta }, sourceFingerprint);
+        } else if (file.name.endsWith(".html") || file.name.endsWith(".htm")) {
+          const titleMatch = text.match(/<title>(.*?)<\/title>/i);
+          const title = (titleMatch && titleMatch[1]) || file.name;
+          startSession({ type: "html", content: text, title: title.slice(0, 60), ...sourceMeta }, sourceFingerprint);
+        } else {
+          startSession({ type: "markdown", content: text, title: file.name, ...sourceMeta }, sourceFingerprint);
+        }
+      };
+      getMarkdownSourceFingerprint(file, text).then(launch).catch(() => launch(null));
     };
     reader.readAsText(file);
   });
@@ -4352,6 +4906,19 @@ window.addEventListener("DOMContentLoaded", () => {
     App.session = sess;
     App.annCounter = (sess.annotations || []).length;
     enterWorkspace();
+    setTimeout(async () => {
+      if (!App.workspaceHandle) {
+        const handle = await loadWorkspaceHandle();
+        if (!handle) return;
+        const permission = await handle.queryPermission({ mode: "read" });
+        if (permission !== "granted") return;
+        App.workspaceHandle = handle;
+        App.workspaceName = handle.name;
+        await listWorkspaceFiles();
+        renderWorkspaceStatus();
+      }
+      await checkSessionSourceOnBoot(App.session);
+    }, 80);
   } else {
     renderHistoryList(); // 没有当前 session 时也渲染历史 tab
   }
