@@ -18,14 +18,27 @@ A zero-dependency, single-file HTML tool for marking up text — selections, mar
 ## 快速开始
 
 ```bash
-# 方式 1：本地起服务（推荐，可启用 File System Access API）
+# 方式 1：安装 macOS 常驻服务（推荐，只需执行一次）
 cd annotator
-python3 -m http.server 8765
-# 浏览器打开 http://localhost:8765/index.html
+./scripts/install-macos-service.sh
+# 浏览器打开 http://127.0.0.1:8765/index.html
 
-# 方式 2：直接打开
+# 方式 2：临时本地服务（关闭终端后服务会停止）
+python3 -m http.server 8765
+# 浏览器打开 http://127.0.0.1:8765/index.html
+
+# 方式 3：直接打开
 # 双击 index.html（File System Access API 不可用，演示模式可正常用）
 ```
+
+macOS 常驻服务使用用户级 LaunchAgent：登录后自动启动，进程退出后自动拉起，不需要每次重新部署。服务状态和日志可这样查看：
+
+```bash
+launchctl print "gui/$(id -u)/com.muskxiang.annotator"
+tail -f "$HOME/Library/Logs/annotator/service.err.log"
+```
+
+固定使用 `127.0.0.1`，不要改成 `localhost`：浏览器会把它视为不同站点，已有任务和标注不会自动迁移。仓库目录变更后重新执行一次安装脚本即可。
 
 > 浏览器端权限（File System Access、localStorage 持久化、剪贴板）要求本地或 https，CloudStudio 远端托管版只跑 demo。
 
@@ -57,6 +70,7 @@ python3 -m http.server 8765
 
 ```
 index.html   ←—— 全部代码（HTML + CSS + JS in one file，约 3500 行 / 116KB）
+scripts/     ←—— macOS 常驻服务安装脚本
 README.md
 LICENSE      ←—— MIT
 CHANGELOG.md
